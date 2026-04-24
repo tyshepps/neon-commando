@@ -170,6 +170,209 @@
    side-scrolling run-and-gun built on Canvas 2D.
    ========================================================= */
 
+/* ---------------- AUDIO (chiptune engine + SFX) ---------------- */
+const Audio8 = (() => {
+  let actx, master, musicGain, sfxGain;
+  let started = false, musicOn = false;
+  let step = 0, nextStepTime = 0, stepDur = 0;
+  let timer = null;
+
+  const noteFreq = (() => {
+    const names = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+    const map = {};
+    for (let oct = 1; oct <= 7; oct++) {
+      for (let i = 0; i < 12; i++) {
+        const midi = (oct + 1) * 12 + i;
+        map[names[i] + oct] = 440 * Math.pow(2, (midi - 69) / 12);
+      }
+    }
+    return map;
+  })();
+
+  // Driving 80s action loop in A minor @ 150 BPM.
+  // 8th-note grid, 32 steps (4 bars).
+  const BASS = [
+    "A2","-","A2","E2","A2","-","E3","-",
+    "A2","-","A2","E2","A2","-","E3","E3",
+    "F2","-","F2","C3","F2","-","C3","-",
+    "G2","-","G2","D3","G2","-","D3","D3",
+  ];
+  const LEAD = [
+    "A4","-","C5","E5","A5","-","E5","C5",
+    "E5","-","C5","A4","B4","-","G#4","-",
+    "F4","-","A4","C5","F5","-","C5","A4",
+    "G4","-","B4","D5","G5","-","D5","B4",
+  ];
+  const HARM = [
+    "-","E4","-","-","-","C5","-","-",
+    "-","E4","-","-","-","B4","-","-",
+    "-","A4","-","-","-","C5","-","-",
+    "-","B4","-","-","-","D5","-","-",
+  ];
+  // K=kick, S=snare, H=hat, -=rest
+  const DRUMS = [
+    "K","H","S","H","K","H","S","H",
+    "K","H","S","H","K","K","S","H",
+    "K","H","S","H","K","H","S","H",
+    "K","H","S","H","K","K","S","S",
+  ];
+
+  function ensure() {
+    if (!actx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      actx = new Ctx();
+      master = actx.createGain(); master.gain.value = 0.55;
+      musicGain = actx.createGain(); musicGain.gain.value = 0.45;
+      sfxGain = actx.createGain(); sfxGain.gain.value = 0.9;
+      musicGain.connect(master); sfxGain.connect(master);
+      master.connect(actx.destination);
+    }
+    if (actx.state === "suspended") actx.resume();
+  }
+
+  function tone(type, freq, t, dur, vol=0.15, dest=musicGain, attack=0.004) {
+    const o = actx.createOscillator();
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    const g = actx.createGain();
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol, t + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(dest);
+    o.start(t); o.stop(t + dur + 0.02);
+    return o;
+  }
+
+  function noise(t, dur, vol, freq, q, dest=musicGain) {
+    const n = (ctx => {
+      const buf = actx.createBuffer(1, Math.max(1, (actx.sampleRate*dur)|0), actx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i=0;i<d.length;i++) d[i] = Math.random()*2-1;
+      const src = actx.createBufferSource(); src.buffer = buf;
+      return src;
+    })();
+    const f = actx.createBiquadFilter();
+    f.type = "bandpass"; f.frequency.value = freq; f.Q.value = q;
+    const g = actx.createGain();
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    n.connect(f); f.connect(g); g.connect(dest);
+    n.start(t); n.stop(t + dur + 0.02);
+  }
+
+  function scheduleStep(s, t) {
+    const i = s % BASS.length;
+    const b = BASS[i], l = LEAD[i], h = HARM[i], d = DRUMS[i];
+    if (b !== "-" && noteFreq[b]) tone("triangle", noteFreq[b], t, stepDur*1.0, 0.28);
+    if (l !== "-" && noteFreq[l]) tone("square",   noteFreq[l], t, stepDur*0.85, 0.11);
+    if (h !== "-" && noteFreq[h]) tone("square",   noteFreq[h], t, stepDur*0.7,  0.06);
+    if (d === "K") { tone("sine", 90, t, 0.09, 0.5); noise(t, 0.04, 0.18, 180, 1.5); }
+    else if (d === "S") { noise(t, 0.09, 0.25, 1800, 1.2); tone("square", 180, t, 0.05, 0.08); }
+    else if (d === "H") { noise(t, 0.025, 0.07, 8500, 0.6); }
+  }
+
+  function scheduler() {
+    if (!actx) return;
+    while (nextStepTime < actx.currentTime + 0.18) {
+      if (musicOn) scheduleStep(step, nextStepTime);
+      step++;
+      nextStepTime += stepDur;
+    }
+  }
+
+  function startMusic(bpm=150) {
+    ensure();
+    stepDur = 60 / bpm / 2;
+    step = 0;
+    nextStepTime = actx.currentTime + 0.08;
+    musicOn = true;
+    if (timer) clearInterval(timer);
+    timer = setInterval(scheduler, 25);
+  }
+
+  const sfx = {
+    shoot() {
+      if (!started) return;
+      const t = actx.currentTime;
+      const o = actx.createOscillator();
+      o.type = "square";
+      o.frequency.setValueAtTime(1600, t);
+      o.frequency.exponentialRampToValueAtTime(350, t + 0.07);
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.18, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.08);
+      o.connect(g); g.connect(sfxGain);
+      o.start(t); o.stop(t + 0.1);
+      noise(t, 0.04, 0.12, 5000, 0.8, sfxGain);
+    },
+    jump() {
+      if (!started) return;
+      const t = actx.currentTime;
+      const o = actx.createOscillator();
+      o.type = "square";
+      o.frequency.setValueAtTime(280, t);
+      o.frequency.exponentialRampToValueAtTime(900, t + 0.11);
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.14, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.13);
+      o.connect(g); g.connect(sfxGain);
+      o.start(t); o.stop(t + 0.15);
+    },
+    hurt() {
+      if (!started) return;
+      const t = actx.currentTime;
+      tone("sawtooth", 220, t, 0.2, 0.22, sfxGain);
+      tone("sawtooth", 110, t, 0.25, 0.2, sfxGain);
+      noise(t, 0.18, 0.2, 700, 1, sfxGain);
+    },
+    boom() {
+      if (!started) return;
+      const t = actx.currentTime;
+      noise(t, 0.3, 0.4, 380, 0.8, sfxGain);
+      const o = actx.createOscillator();
+      o.type = "sine";
+      o.frequency.setValueAtTime(160, t);
+      o.frequency.exponentialRampToValueAtTime(40, t + 0.25);
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.35, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+      o.connect(g); g.connect(sfxGain);
+      o.start(t); o.stop(t + 0.32);
+    },
+    pickup() {
+      if (!started) return;
+      const t = actx.currentTime;
+      tone("square", noteFreq["C5"], t,      0.08, 0.18, sfxGain);
+      tone("square", noteFreq["E5"], t+0.07, 0.08, 0.18, sfxGain);
+      tone("square", noteFreq["G5"], t+0.14, 0.12, 0.18, sfxGain);
+    },
+    defuse() {
+      if (!started) return;
+      const t = actx.currentTime;
+      ["A4","C5","E5","A5","C6","E6","A6"].forEach((n,i) => {
+        tone("square", noteFreq[n], t + i*0.09, 0.18, 0.22, sfxGain);
+      });
+    },
+    dead() {
+      if (!started) return;
+      const t = actx.currentTime;
+      ["A4","G4","F4","E4","D4","C4","B3","A3"].forEach((n,i) => {
+        tone("square", noteFreq[n], t + i*0.1, 0.14, 0.18, sfxGain);
+      });
+    },
+  };
+
+  return {
+    init() {
+      if (started) { ensure(); return; }
+      started = true;
+      ensure();
+      startMusic(150);
+    },
+    musicOn(v) { musicOn = !!v; },
+    sfx,
+  };
+})();
+
 const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
 ctx.imageSmoothingEnabled = false;
@@ -209,6 +412,7 @@ const keyMap = {
   KeyJ:"shoot", KeyZ:"shoot", KeyX:"shoot",
 };
 addEventListener("keydown", e => {
+  Audio8.init();
   const k = keyMap[e.code];
   if (k) {
     if (!keys[k]) pressed[k] = true;
@@ -227,7 +431,7 @@ addEventListener("keyup", e => {
 function bindTouch(id, key) {
   const el = document.getElementById(id);
   if (!el) return;
-  const on = e => { e.preventDefault(); if (!keys[key]) pressed[key] = true; keys[key] = true; if (game.state !== "play") handleAnyKey(); };
+  const on = e => { e.preventDefault(); Audio8.init(); if (!keys[key]) pressed[key] = true; keys[key] = true; if (game.state !== "play") handleAnyKey(); };
   const off = e => { e.preventDefault(); keys[key] = false; };
   el.addEventListener("touchstart", on, {passive:false});
   el.addEventListener("touchend", off, {passive:false});
@@ -277,6 +481,7 @@ function startGame(){
   document.getElementById("start").classList.add("hidden");
   document.getElementById("gameover").classList.add("hidden");
   document.getElementById("victory").classList.add("hidden");
+  Audio8.musicOn(true);
 }
 
 // --------------------- ENTITIES ---------------------
@@ -461,6 +666,7 @@ function updatePlayer(){
   if ((consume("jump") || consume("up")) && p.onGround) {
     p.vy = -4.4;
     p.onGround = false;
+    Audio8.sfx.jump();
   }
 
   p.aimUp = !!keys.up && !p.onGround ? false : !!keys.up; // allow aim up on ground
@@ -550,6 +756,7 @@ function fireBullet(){
   const muzzleY = p.aimUp ? p.y - 2 : p.y + 10;
   bullets.push({ x: muzzleX, y: muzzleY, vx, vy, w:4, h:2, life: 60 });
   addParticles(muzzleX, muzzleY, 2, { color: C.yellow, spread: 1, life: 6, gravity: 0, size: 1 });
+  Audio8.sfx.shoot();
 }
 
 // --------------------- BULLETS ---------------------
@@ -586,6 +793,7 @@ function updateBullets(){
           game.kills++;
           addParticles(e.x+e.w/2, e.y+e.h/2, 14, { color: C.pink, spread: 3, life: 24 });
           addParticles(e.x+e.w/2, e.y+e.h/2, 8, { color: C.yellow, spread: 2.5, life: 18 });
+          Audio8.sfx.boom();
           // chance to drop hp
           if (Math.random() < 0.12) pickups.push({ x:e.x+e.w/2-5, y:e.y, w:10, h:10, vy:-1, t:0, kind:"hp" });
         }
@@ -604,6 +812,9 @@ function updateBullets(){
         shake(8);
         addParticles(bomb.x+bomb.w/2, bomb.y+bomb.h/2, 60, { color: C.cyan, spread: 5, life: 40 });
         addParticles(bomb.x+bomb.w/2, bomb.y+bomb.h/2, 40, { color: C.lime, spread: 5, life: 40 });
+        Audio8.sfx.boom();
+        Audio8.sfx.defuse();
+        Audio8.musicOn(false);
         setTimeout(()=> {
           if (game.state === "play"){
             game.state = "win";
@@ -779,9 +990,13 @@ function damagePlayer(amt, kbSign){
   player.vy = -2;
   shake(4);
   addParticles(player.x+player.w/2, player.y+player.h/2, 10, { color: C.red, spread: 3, life: 18 });
+  Audio8.sfx.hurt();
   if (player.hp <= 0){
     player.hp = 0;
     addParticles(player.x+player.w/2, player.y+player.h/2, 30, { color: C.red, spread: 4, life: 30 });
+    Audio8.sfx.boom();
+    Audio8.sfx.dead();
+    Audio8.musicOn(false);
     setTimeout(()=>{
       if (game.state === "play"){
         game.state = "dead";
@@ -803,6 +1018,7 @@ function updatePickups(){
       if (pk.kind === "hp"){
         player.hp = Math.min(player.maxHp, player.hp + 2);
         addParticles(pk.x+5, pk.y+5, 12, { color: C.lime, spread: 2, life: 20 });
+        Audio8.sfx.pickup();
       }
       pickups.splice(i,1);
     } else if (pk.t > 60*18){
